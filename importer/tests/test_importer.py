@@ -8,7 +8,7 @@ import pytest
 from importer import config
 from importer.chunk import chunk_text
 from importer.embed import EmbeddingError, embed
-from importer.parse import MAX_PAGES, TooComplex, UnsupportedFile, parse_document
+from importer.parse import MAX_PAGES, TooComplex, UnsupportedFile, parse_document, parse_pdf
 from importer.run import run_import
 from importer.sources import MAX_BYTES, DirSource, Item
 
@@ -262,3 +262,37 @@ def test_s3_settings_are_read_from_the_store_values():
            "SOURCE_S3_ENDPOINT": "http://files.internal:9000", "SOURCE_S3_BUCKET": "docs", "SOURCE_S3_ACCESS_KEY": "a", "SOURCE_S3_SECRET_KEY": "s"}
     s3 = config.load(env).s3
     assert (s3.endpoint, s3.bucket, s3.secure) == ("files.internal:9000", "docs", False)
+
+
+# ---- PDFs are read in a separate process with limits
+def test_pdf_is_read_in_a_separate_process(monkeypatch):
+    import os
+    seen = {}
+    real = parse_pdf.__globals__["_pdf_to_text"]
+
+    def spy(*a, **k):
+        seen["pid"] = os.getpid()
+        return real(*a, **k)
+
+    monkeypatch.setattr("importer.parse._pdf_to_text", spy)
+    assert "Hello Liivo" in parse_document("a.pdf", PDF)
+    assert "pid" not in seen  # the work did not happen in this process
+
+
+def test_a_pdf_that_takes_too_long_is_stopped():
+    with pytest.raises(TooComplex, match="took too long"):
+        parse_pdf(PDF, timeout=0)
+
+
+def test_a_garbled_pdf_is_an_ordinary_error_with_only_its_kind(tmp_path):
+    with pytest.raises(Exception) as e:
+        parse_document("a.pdf", b"%PDF-1.4 this is not really a pdf")
+    assert not isinstance(e.value, TooComplex)
+    assert str(e.value).isidentifier()  # a class name, not parser text
+
+
+def test_text_is_counted_as_it_is_produced(monkeypatch):
+    from importer import parse
+    monkeypatch.setattr(parse, "MAX_CHARS", 3)
+    with pytest.raises(TooComplex, match="PDF text is larger"):
+        parse_document("a.pdf", make_pdf("Hello Liivo"))

@@ -39,7 +39,8 @@ The tests use a local stand-in for the embedding provider and an in-memory store
 ## Security notes
 - Settings come from the environment; nothing is read from the documents themselves.
 - The folder source never follows links or leaves its folder.
-- Reads are capped at the file-size limit even if a source lies about a file's size, and PDF extraction stops early at its page and text limits. Parsing is not run in a separate process with its own limits: run the job with the container limits your platform provides.
+- Reads are capped at the file-size limit even if a source lies about a file's size.
+- PDFs are read in a **separate process** with a 120 second time limit and a 2 GiB memory limit (where the platform enforces it, i.e. Linux). Text is counted as it is produced and stops at 10 million characters, and PDFs over 1000 pages are refused. A hostile or broken PDF can only cost its own process, which is killed on timeout or dies when it runs out of memory; the job reports that file as failed and carries on. Other file types are plain text and are bounded by the size limit.
 
 ## License
 MIT. See `LICENSE`.
