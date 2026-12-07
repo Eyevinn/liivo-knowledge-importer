@@ -10,7 +10,7 @@ It is open source and does not need Liivo Knowledge: any pgvector database and a
 - Embeds with an OpenAI-style `POST /embeddings`: Berget AI, Mistral AI or OpenAI. Models whose name contains `e5` get the `passage: ` prefix, as those models expect.
 - Writes to pgvector with Swedish full-text search next to the vectors (hybrid search). The model and dimension are fixed per collection: changing the model needs a re-index.
 - Is **incremental**: files are compared by SHA-256, changed files are re-indexed, removed files are removed, unchanged files are skipped. One bad file never stops the rest.
-- Prints one summary line, for example `{"added":2,"updated":1,"removed":0,"unchanged":3,"failed":[]}`: counts and file names only, never document text, keys, response bodies or addresses. Exit code 0 when all went well, 1 when a file failed, 2 for a missing setting (named), 3 for an unexpected error (only its type is printed).
+- Prints one summary line, for example `{"added":2,"updated":1,"removed":0,"unchanged":3,"failed":[]}` (totals; with several collections it also has `"collections": {"hr": {...}, ...}` with the same counts per collection): counts and file names only, never document text, keys, response bodies or addresses. Exit code 0 when all went well, 1 when a file failed, 2 for a missing setting (named), 3 for an unexpected error (only its type is printed).
 
 ## Settings
 The job runner injects the workspace's parameter store as environment variables.
@@ -18,7 +18,8 @@ The job runner injects the workspace's parameter store as environment variables.
 | Setting | Meaning |
 |---|---|
 | `DATABASE_URL` | pgvector database, `postgres://user:password@host:5432/db` |
-| `COLLECTION` | name of the collection (default `default`) |
+| `COLLECTION` | name of the collection when `COLLECTIONS` is not set (default `default`) |
+| `COLLECTIONS` | comma-separated collection names (at most 20; `default` is always included). The first part of a file's key is its collection: `hr/policy.md` goes to `hr`, a file without a prefix goes to `default`, a prefix that is not listed is ignored. Each collection is imported into its own tables in one run. Not set: the old single-collection mode, every file goes to `COLLECTION` |
 | `EMBEDDING_PROVIDER` | `berget`, `mistral` or `openai` |
 | `EMBEDDING_MODEL` | for example `intfloat/multilingual-e5-large` |
 | `EMBEDDING_DIMENSION` | the model's vector size, for example `1024` |

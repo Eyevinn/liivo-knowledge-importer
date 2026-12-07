@@ -1,5 +1,6 @@
 """Settings come from the workspace's parameter store, which the job runner injects as environment variables."""
 import os
+import re
 from dataclasses import dataclass
 
 EMBEDDING_BASE_URLS = {
@@ -42,6 +43,13 @@ class Settings:
     embedding: Embedding
     source_dir: str | None
     s3: S3 | None
+    # Set from COLLECTIONS: each collection is the first part of the file key (<collection>/<file>), and files without a
+    # prefix belong to "default". Empty means the old single-collection mode: every file goes to `collection`.
+    collections: tuple[str, ...] = ()
+
+
+COLLECTION_NAME = re.compile(r"^[a-z][a-z0-9_]{0,40}$")
+MAX_COLLECTIONS = 20
 
 
 def _need(env: dict, key: str) -> str:
@@ -74,10 +82,21 @@ def load(env: dict | None = None) -> Settings:
             secure=endpoint.startswith("https://"),
             prefix=env.get("SOURCE_S3_PREFIX", "").strip(),
         )
+    collections: tuple[str, ...] = ()
+    raw = env.get("COLLECTIONS", "").strip()
+    if raw:
+        names = [n.strip() for n in raw.split(",") if n.strip()]
+        for n in names:
+            if not COLLECTION_NAME.match(n):
+                raise ConfigError("COLLECTIONS holds an invalid collection name")
+        collections = tuple(dict.fromkeys(["default", *names]))  # always has default, no duplicates
+        if len(collections) > MAX_COLLECTIONS:
+            raise ConfigError(f"COLLECTIONS holds more than {MAX_COLLECTIONS} collections")
     return Settings(
         database_url=_need(env, "DATABASE_URL"),
         collection=env.get("COLLECTION", "default").strip() or "default",
         embedding=Embedding(provider, _need(env, "EMBEDDING_MODEL"), dimension, _need(env, "EMBEDDING_API_KEY")),
         source_dir=source_dir,
         s3=s3,
+        collections=collections,
     )

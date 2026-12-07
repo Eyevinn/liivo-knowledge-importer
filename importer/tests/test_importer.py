@@ -9,7 +9,7 @@ from importer import config
 from importer.chunk import chunk_text
 from importer.embed import EmbeddingError, embed
 from importer.parse import MAX_PAGES, TooComplex, UnsupportedFile, parse_document, parse_pdf
-from importer.run import run_import
+from importer.run import run_import, summary
 from importer.sources import MAX_BYTES, DirSource, Item
 
 DIM = 3
@@ -163,22 +163,22 @@ def test_import_adds_updates_removes_and_skips_unchanged(tmp_path):
     (tmp_path / "katter.md").write_text("Katter jagar möss.")
     (tmp_path / "bilar.md").write_text("Bilar har motor.")
     st = MemStore(); s = settings(tmp_path); src = DirSource(str(tmp_path))
-    r1 = run_import(st, s, src, fake_embed)
+    r1 = run_import(st, s, src, fake_embed)["kb"]
     assert sorted(r1.added) == ["bilar.md", "katter.md"] and st.ensured == ("kb", DIM, E5.model)
 
     (tmp_path / "bilar.md").unlink()
     (tmp_path / "nytt.md").write_text("Ny bil.")
     (tmp_path / "katter.md").write_text("Katter jagar möss och fåglar.")
-    r2 = run_import(st, s, src, fake_embed)
+    r2 = run_import(st, s, src, fake_embed)["kb"]
     assert r2.added == ["nytt.md"] and r2.updated == ["katter.md"] and r2.removed == ["bilar.md"]
-    r3 = run_import(st, s, src, fake_embed)
+    r3 = run_import(st, s, src, fake_embed)["kb"]
     assert sorted(r3.unchanged) == ["katter.md", "nytt.md"] and not (r3.added or r3.updated or r3.removed)
 
 
 def test_one_bad_file_is_reported_without_stopping_the_rest(tmp_path):
     (tmp_path / "ok.md").write_text("Hej.")
     (tmp_path / "bad.exe").write_bytes(b"x")
-    r = run_import(MemStore(), settings(tmp_path), DirSource(str(tmp_path)), fake_embed)
+    r = run_import(MemStore(), settings(tmp_path), DirSource(str(tmp_path)), fake_embed)["kb"]
     assert r.added == ["ok.md"] and [f["name"] for f in r.failed] == ["bad.exe"]
     assert "Unsupported" in r.failed[0]["error"]
 
@@ -193,7 +193,7 @@ class LyingSource(DirSource):
 
 
 def test_a_file_that_is_too_large_is_skipped_even_when_the_listing_lies(tmp_path):
-    r = run_import(MemStore(), settings(tmp_path), LyingSource(str(tmp_path)), fake_embed)
+    r = run_import(MemStore(), settings(tmp_path), LyingSource(str(tmp_path)), fake_embed)["kb"]
     assert r.failed == [{"name": "huge.md", "error": "TooLarge: File is larger than 50 MB"}]
 
 
@@ -226,7 +226,7 @@ def test_failures_show_our_own_messages_but_only_the_kind_of_any_other_error(tmp
             if name == "a.md":
                 raise RuntimeError("could not connect to postgres://postgres:s3cret@10.0.0.5:5432/x")
             return b"x"
-    r = run_import(MemStore(), settings(tmp_path), Boom(str(tmp_path)), fake_embed)
+    r = run_import(MemStore(), settings(tmp_path), Boom(str(tmp_path)), fake_embed)["kb"]
     by = {f["name"]: f["error"] for f in r.failed}
     assert by["a.md"] == "RuntimeError"
     assert "s3cret" not in json.dumps(r.failed) and "10.0.0.5" not in json.dumps(r.failed)
@@ -296,3 +296,54 @@ def test_text_is_counted_as_it_is_produced(monkeypatch):
     monkeypatch.setattr(parse, "MAX_CHARS", 3)
     with pytest.raises(TooComplex, match="PDF text is larger"):
         parse_document("a.pdf", make_pdf("Hello Liivo"))
+
+
+# ---- several collections: <collection>/<file>, unprefixed files are "default"
+class MultiStore:
+    def __init__(self):
+        self.docs: dict[str, dict[str, str]] = {}
+        self.ensured: list[str] = []
+
+    def ensure_collection(self, name, dim, model): self.ensured.append(name); self.docs.setdefault(name, {})
+    def doc_hashes(self, name): return dict(self.docs[name])
+    def replace_doc(self, name, source, digest, chunks): self.docs[name][source] = digest
+    def remove_doc(self, name, source): self.docs[name].pop(source, None)
+
+
+def multi(tmp_path, names):
+    return config.Settings("postgres://x", "default", E5, str(tmp_path), None, tuple(names))
+
+
+def test_files_go_to_the_collection_named_by_their_prefix(tmp_path):
+    (tmp_path / "hr").mkdir(); (tmp_path / "ops").mkdir()
+    (tmp_path / "hr" / "policy.md").write_text("Semester.")
+    (tmp_path / "ops" / "runbook.md").write_text("Starta om.")
+    (tmp_path / "old.md").write_text("Gammalt.")  # no prefix: default
+    (tmp_path / "other").mkdir(); (tmp_path / "other" / "x.md").write_text("Okänd.")  # not a collection: ignored
+    st = MultiStore()
+    res = run_import(st, multi(tmp_path, ["default", "hr", "ops"]), DirSource(str(tmp_path)), fake_embed)
+    assert list(st.docs) == ["default", "hr", "ops"]
+    assert list(st.docs["hr"]) == ["policy.md"] and list(st.docs["ops"]) == ["runbook.md"] and list(st.docs["default"]) == ["old.md"]
+    assert res["hr"].added == ["policy.md"]
+    out = summary(res)
+    assert out["added"] == 3 and out["collections"]["hr"]["added"] == 1 and out["failed"] == []
+
+
+def test_a_removed_file_is_removed_only_from_its_own_collection(tmp_path):
+    (tmp_path / "hr").mkdir(); (tmp_path / "hr" / "a.md").write_text("A."); (tmp_path / "b.md").write_text("B.")
+    st = MultiStore(); s = multi(tmp_path, ["default", "hr"]); src = DirSource(str(tmp_path))
+    run_import(st, s, src, fake_embed)
+    (tmp_path / "hr" / "a.md").unlink()
+    res = run_import(st, s, src, fake_embed)
+    assert res["hr"].removed == ["a.md"] and res["default"].unchanged == ["b.md"] and st.docs["hr"] == {}
+
+
+def test_collections_setting_is_validated_and_always_has_default():
+    base = {"EMBEDDING_PROVIDER": "mistral", "EMBEDDING_MODEL": "m", "EMBEDDING_DIMENSION": "5", "EMBEDDING_API_KEY": "k", "DATABASE_URL": "postgres://x", "SOURCE_DIR": "/tmp"}
+    assert config.load({**base, "COLLECTIONS": "hr, ops"}).collections == ("default", "hr", "ops")
+    assert config.load(base).collections == ()
+    for bad in ("HR", "a b", "1x", "../x"):
+        with pytest.raises(config.ConfigError):
+            config.load({**base, "COLLECTIONS": bad})
+    with pytest.raises(config.ConfigError):
+        config.load({**base, "COLLECTIONS": ",".join(f"c{i}" for i in range(25))})
